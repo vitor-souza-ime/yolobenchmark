@@ -1,3 +1,6 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
 """
 Benchmark comparativo YOLO (v5 -> v26), variante medium.
 
@@ -33,6 +36,8 @@ import random
 import sys
 import threading
 import time
+import urllib.request
+import zipfile
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -105,23 +110,35 @@ def set_reproducibility(seed: int = SEED) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def detect_device() -> tuple[str, str]:
+def detect_device() -> tuple[str, torch.device, str]:
     """
-    Retorna:
-      - device para Ultralytics: "0" em CUDA, "mps" ou "cpu"
-      - rótulo legível para relatório
+    Retorna três valores diferentes para evitar incompatibilidade entre APIs:
+
+      1. device_arg:
+         argumento aceito por Ultralytics em predict()/val()
+         ("0", "mps" ou "cpu");
+
+      2. torch_device:
+         torch.device válido para model.to()
+         ("cuda:0", "mps" ou "cpu");
+
+      3. device_label:
+         rótulo legível para o relatório.
+
+    A versão anterior passava a string "0" diretamente a model.to(), o que
+    provoca RuntimeError: Invalid device string: '0' no PyTorch.
     """
     if torch.cuda.is_available():
         name = torch.cuda.get_device_name(0)
         print(f"GPU CUDA detectada: {name}")
-        return "0", f"CUDA: {name}"
+        return "0", torch.device("cuda:0"), f"CUDA: {name}"
 
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         print("GPU Apple Silicon (MPS) detectada.")
-        return "mps", "MPS"
+        return "mps", torch.device("mps"), "MPS"
 
     print("GPU não detectada. Usando CPU.")
-    return "cpu", "CPU"
+    return "cpu", torch.device("cpu"), "CPU"
 
 
 def synchronize(device: str) -> None:
@@ -267,14 +284,34 @@ def prepare_coco_val2017() -> tuple[Path, list[Path]]:
     images_dir.mkdir(parents=True, exist_ok=True)
 
     # Rótulos.
+    #
+    # Não usamos aqui download(..., unzip=True), pois a rotina da Ultralytics
+    # pode pular a extração quando /content/datasets/coco já existe e não está
+    # vazio. Isso foi exatamente o que apareceu no primeiro teste:
+    # "Skipping ... unzip as destination directory .../coco is not empty".
+    #
+    # Em vez disso, baixamos o ZIP e fazemos a extração explicitamente.
     if not labels_dir.exists():
         print("\nBaixando rótulos COCO...")
-        download(
-            [f"{ASSETS_URL}/coco2017labels-segments.zip"],
-            dir=datasets_dir,
-            unzip=True,
-            delete=True,
-            threads=1,
+        labels_zip = datasets_dir / "coco2017labels-segments.zip"
+        labels_url = "https://ultralytics.com/assets/coco2017labels-segments.zip"
+
+        if not labels_zip.exists():
+            urllib.request.urlretrieve(labels_url, labels_zip)
+
+        print("Extraindo rótulos COCO...")
+        with zipfile.ZipFile(labels_zip, "r") as zf:
+            zf.extractall(datasets_dir)
+
+        try:
+            labels_zip.unlink()
+        except OSError:
+            pass
+
+    if not labels_dir.exists():
+        raise FileNotFoundError(
+            "Os rótulos COCO val2017 não foram encontrados após a extração: "
+            f"{labels_dir}"
         )
 
     # Somente val2017.
@@ -823,7 +860,7 @@ def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     set_reproducibility()
 
-    device, device_label = detect_device()
+    device, torch_device, device_label = detect_device()
     print(f"Dispositivo selecionado: {device_label}\n")
 
     env = collect_environment(device_label)
@@ -847,7 +884,7 @@ def main() -> None:
 
         try:
             model = YOLO(weight)
-            model.to(device)
+            model.to(torch_device)
 
             # Fusão Conv+BN para inferência, aplicada igualmente a todos.
             # Isso também aproxima parâmetros/GFLOPs das especificações publicadas.
